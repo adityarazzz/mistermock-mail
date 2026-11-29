@@ -4,6 +4,39 @@ import { isMissingColumnError, isMissingTableError } from "./src/lib/database-er
 import type { InboundQueueMessage } from "./src/lib/email/inbound";
 import type { WebhookRetryMessage } from "./src/lib/email/webhooks";
 import type { ImportJobMessage } from "./src/lib/import/jobs-types";
+import { getSecurityHeaders } from "./src/lib/security/headers";
+
+const LOCAL_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * mistermock: the app is never served over plain HTTP. Workers answers both schemes on a custom
+ * domain unless the zone's "Always Use HTTPS" is on, and HSTS only protects a browser that already
+ * saw it over HTTPS, so a first visit over HTTP could be read or altered on the network. GET and
+ * HEAD get a cacheable 301; other methods get a 308 so a client retries the same method over
+ * HTTPS. Local development hosts keep HTTP.
+ */
+export function httpsRedirect(request: Request): Response | null {
+	const url = new URL(request.url);
+	if (url.protocol !== "http:" || LOCAL_HOSTNAMES.has(url.hostname) || url.hostname.endsWith(".localhost")) return null;
+	url.protocol = "https:";
+	const status = request.method === "GET" || request.method === "HEAD" ? 301 : 308;
+	return new Response(null, { status, headers: { Location: url.toString(), "Cache-Control": "max-age=3600" } });
+}
+
+/**
+ * mistermock: the framework adds the security headers to pages and route handlers, but not to its own
+ * redirect responses (such as `/` to `/login`). Fills in only the headers a response lacks, so a route
+ * that sets its own stricter policy (attachments, Drive previews) keeps it. A WebSocket upgrade is
+ * returned as is.
+ */
+export function withBaselineSecurityHeaders(response: Response): Response {
+	if (response.status === 101 || (response as Response & { webSocket?: unknown }).webSocket) return response;
+	const missing = getSecurityHeaders().filter(({ key }) => !response.headers.has(key));
+	if (missing.length === 0) return response;
+	const copy = new Response(response.body, response);
+	for (const { key, value } of missing) copy.headers.set(key, value);
+	return copy;
+}
 
 export function isInboundQueueMessage(payload: unknown): payload is InboundQueueMessage {
 	return (
@@ -119,7 +152,9 @@ export function withD1BookmarkCookie(request: Request, response: Response, sessi
 	const bookmark = typeof session?.getBookmark === "function" ? session.getBookmark() : null;
 	if (!bookmark) return response;
 	const copy = new Response(response.body, response);
-	copy.headers.append("Set-Cookie", `${D1_SESSION_COOKIE}=${encodeURIComponent(bookmark)}; HttpOnly; SameSite=Lax; Path=/`);
+	// mistermock: Secure over HTTPS, like the session cookie.
+	const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+	copy.headers.append("Set-Cookie", `${D1_SESSION_COOKIE}=${encodeURIComponent(bookmark)}; HttpOnly; SameSite=Lax; Path=/${secure}`);
 	return copy;
 }
 

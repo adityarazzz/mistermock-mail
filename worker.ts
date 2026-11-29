@@ -13,6 +13,8 @@ import {
 	isInboundQueueMessage,
 	isWebhookRetryMessage,
 	settleFailedInboundMessage,
+	httpsRedirect,
+	withBaselineSecurityHeaders,
 	withD1BookmarkCookie,
 	withD1ReadSession,
 } from "./worker-utils";
@@ -21,7 +23,7 @@ import { sweepOrphanedRawMail } from "./src/lib/email/raw-sweeper";
 import { pruneExpiredMessageActionUndoClaims } from "./src/lib/messages/actions/claims";
 import { processImportJob, sweepImportJobs } from "./src/lib/import/jobs";
 import { processWebhookRetry, type WebhookRetryMessage } from "./src/lib/email/webhooks";
-import { resolveIncomingMail, forwardMessage } from "./src/lib/email/incoming";
+import { resolveIncomingMail, forwardMessage, isUnknownRecipient } from "./src/lib/email/incoming";
 import { createBatchBudget } from "./src/lib/deliverability/ingest";
 import { getUserFromSession } from "./src/lib/auth/session";
 import { getSessionTokenFromRequest } from "./src/lib/realtime/utils";
@@ -51,6 +53,8 @@ export { RealtimeHub } from "./src/lib/realtime/hub";
 
 export default {
 	async fetch(request: Request, rawEnv: CloudflareEnv, ctx: ExecutionContext) {
+		const insecure = httpsRedirect(request);
+		if (insecure) return insecure;
 		// An mta-sts.<domain> host serves the policy file and nothing else of the app.
 		const requestUrl = new URL(request.url);
 		const blocked = guardMtaStsHost({ hostname: requestUrl.hostname, pathname: requestUrl.pathname, method: request.method });
@@ -86,7 +90,7 @@ export default {
 		}
 
 		const response = await runWithD1Session(d1Session?.session, () => vinextHandler.fetch(request, env, ctx));
-		return withD1BookmarkCookie(request, response, d1Session?.session);
+		return withBaselineSecurityHeaders(withD1BookmarkCookie(request, response, d1Session?.session));
 	},
 
 	async email(message: ForwardableEmailMessage, rawEnv: CloudflareEnv, ctx: ExecutionContext) {
@@ -109,6 +113,10 @@ export default {
 
 			if (decision?.action === "reject") {
 				message.setReject(decision.rejectReason ?? "Message rejected by routing rule");
+				return;
+			}
+			if (!decision && (await isUnknownRecipient(env, message.from, message.to, headerMap))) {
+				message.setReject("5.1.1 No such mailbox here");
 				return;
 			}
 			const raw = await new Response(message.raw).arrayBuffer();

@@ -5,7 +5,11 @@
 	"compatibility_date": "2026-05-20",
 	"keep_vars": true,
 	"workers_dev": false,
-	"routes": [{ "pattern": "mail.mistermock.com", "custom_domain": true }],
+	"routes": [
+		{ "pattern": "mail.mistermock.com", "custom_domain": true },
+		// Serves only /.well-known/mta-sts.txt (worker.ts keeps the rest of the app off mta-sts.* hosts).
+		{ "pattern": "mta-sts.mistermock.com", "custom_domain": true },
+	],
 	"preview_urls": false,
 	"vars": { "APP_URL": "https://mail.mistermock.com" },
 	"compatibility_flags": [

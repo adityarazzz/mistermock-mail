@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import { getDb } from "@/db";
 import { passwordResetTokens, users } from "@/db/schema";
 import { newId } from "@/lib/ids";
@@ -12,6 +12,20 @@ import { buildPasswordResetEmail } from "@/lib/auth/password-reset-utils";
 import type { Translator } from "@/lib/i18n/utils";
 
 const TOKEN_MINUTES = 30;
+/**
+ * mistermock: per-account limits on reset mail. The per-IP login limiter alone lets anyone who knows
+ * an address (they are public) send reset mail from many IPs, which spams the recovery inbox and
+ * spends the sending provider's daily quota (100 a day on Resend's free plan), stopping real mail.
+ */
+export const RESET_MAIL_COOLDOWN_MS = 5 * 60_000;
+export const RESET_MAIL_DAILY_LIMIT = 5;
+
+/** True when this account may be sent another reset mail now, given its recent reset tokens (newest first). */
+export function resetMailAllowed(recentCreatedAt: Date[], now: number = Date.now()): boolean {
+	if (recentCreatedAt.length >= RESET_MAIL_DAILY_LIMIT) return false;
+	const newest = recentCreatedAt[0]?.getTime();
+	return newest === undefined || now - newest >= RESET_MAIL_COOLDOWN_MS;
+}
 
 /**
  * Mail a reset link to the account's recovery address. Silent about whether
@@ -30,6 +44,16 @@ export async function requestPasswordReset(env: CloudflareEnv, email: string, or
 	}
 	if (!user.resetEmail) {
 		console.warn("Password reset skipped: account has no recovery email");
+		return;
+	}
+	const recent = await db
+		.select({ createdAt: passwordResetTokens.createdAt })
+		.from(passwordResetTokens)
+		.where(and(eq(passwordResetTokens.userId, user.id), gt(passwordResetTokens.createdAt, new Date(Date.now() - 86_400_000))))
+		.orderBy(desc(passwordResetTokens.createdAt))
+		.limit(RESET_MAIL_DAILY_LIMIT);
+	if (!resetMailAllowed(recent.map((row) => row.createdAt))) {
+		console.warn("Password reset skipped: per-account reset mail limit reached");
 		return;
 	}
 

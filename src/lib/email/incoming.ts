@@ -3,6 +3,24 @@ import { recordRuleMatch, resolveInboundAddress, type RoutingDecision } from "@/
 import { matchReportAddress } from "@/lib/deliverability/report-address";
 import { forwardedMarker, MAILFLARE_FORWARDED_HEADER } from "@/lib/email/account-forwarding";
 
+/**
+ * mistermock: true only when the lookup succeeded and nothing on this install takes the address (no
+ * mailbox, alias, catch-all rule or report address). The Worker then refuses the message during the
+ * SMTP session, so a sender who mistyped an address gets a bounce from their own server instead of the
+ * mail vanishing, and spam to made-up addresses costs no storage write, queue message or later
+ * delete. `resolveIncomingMail` answers null both for "no route" and for an error; this check is the
+ * strict one, and a lookup error answers false so the message is kept as before, never bounced.
+ */
+export async function isUnknownRecipient(env: CloudflareEnv, from: string, to: string, headers?: Record<string, string>): Promise<boolean> {
+	try {
+		if (await matchReportAddress(env, to)) return false;
+		return (await resolveInboundAddress(getDb(env), to, from, { headers })) === null;
+	} catch (error) {
+		console.error(`Recipient check failed for ${to}`, error);
+		return false;
+	}
+}
+
 /** A routing decision, or `report`: DMARC report mail, which only the report queue consumer may touch. */
 export type IncomingDecision = RoutingDecision | { action: "report" };
 
